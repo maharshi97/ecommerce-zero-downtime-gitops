@@ -1,0 +1,110 @@
+groups:
+  - name: ecommerce-api-alerts
+    interval: 30s
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{service="ecommerce-api", status_code=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{service="ecommerce-api"}[5m]))
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+          service: ecommerce-api
+        annotations:
+          summary: "High 5xx error rate on ecommerce-api"
+          description: "The ecommerce-api is returning more than 5% server errors. Current error rate is {{ $value | humanizePercentage }}."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"
+          dashboard_url: "https://grafana.internal/d/ecommerce-api/ecommerce-api-dashboard"
+
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{service="ecommerce-api"}[5m])) by (le))
+          > 2
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+          service: ecommerce-api
+        annotations:
+          summary: "High p99 latency on ecommerce-api"
+          description: "The 99th percentile latency for ecommerce-api has exceeded 2 seconds for the last 5 minutes. Current p99 is {{ $value | humanizeDuration }}."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"
+          dashboard_url: "https://grafana.internal/d/ecommerce-api/ecommerce-api-dashboard"
+
+      - alert: PodCrashLooping
+        expr: |
+          increase(kube_pod_container_status_restarts_total{namespace="ecommerce", container="ecommerce-api"}[15m]) > 3
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+          service: ecommerce-api
+        annotations:
+          summary: "Pod {{ $labels.pod }} is crash looping"
+          description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} has restarted {{ $value }} times in the last 15 minutes."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"
+
+      - alert: HighMemoryUsage
+        expr: |
+          (
+            container_memory_working_set_bytes{namespace="ecommerce", container="ecommerce-api"}
+            /
+            container_spec_memory_limit_bytes{namespace="ecommerce", container="ecommerce-api"}
+          ) > 0.80
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+          service: ecommerce-api
+        annotations:
+          summary: "High memory usage on pod {{ $labels.pod }}"
+          description: "Container {{ $labels.container }} in pod {{ $labels.pod }} is using {{ $value | humanizePercentage }} of its memory limit."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"
+
+      - alert: HighCPUUsage
+        expr: |
+          (
+            sum(rate(container_cpu_usage_seconds_total{namespace="ecommerce", container="ecommerce-api"}[5m])) by (pod)
+            /
+            sum(container_spec_cpu_quota{namespace="ecommerce", container="ecommerce-api"} / container_spec_cpu_period{namespace="ecommerce", container="ecommerce-api"}) by (pod)
+          ) > 0.80
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+          service: ecommerce-api
+        annotations:
+          summary: "High CPU usage on pod {{ $labels.pod }}"
+          description: "Pod {{ $labels.pod }} in namespace ecommerce is using more than 80% of its CPU limit. Current usage is {{ $value | humanizePercentage }}."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"
+
+  - name: redis-alerts
+    interval: 30s
+    rules:
+      - alert: RedisDown
+        expr: redis_up{service="redis"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+          service: redis
+        annotations:
+          summary: "Redis instance is down"
+          description: "Redis exporter at {{ $labels.instance }} reports that Redis is unreachable. The ecommerce-api depends on Redis for caching and order storage."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"
+
+      - alert: TooManyActiveConnections
+        expr: redis_connected_clients{service="redis"} > 500
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+          service: redis
+        annotations:
+          summary: "Redis has too many active connections"
+          description: "Redis currently has {{ $value }} active client connections, which exceeds the threshold of 500. This may indicate a connection leak or unexpected traffic surge."
+          runbook_url: "https://github.com/your-org/ecommerce-gitops/blob/main/docs/runbook-incident-response.md"

@@ -1,0 +1,93 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+  external_labels:
+    cluster: ecommerce-gitops
+    environment: production
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+      scheme: http
+      timeout: 10s
+      api_version: v2
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: prometheus
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - localhost:9090
+        labels:
+          service: prometheus
+
+  - job_name: ecommerce-api
+    metrics_path: /metrics
+    scrape_interval: 10s
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - ecommerce
+    relabel_configs:
+      - source_labels:
+          - __meta_kubernetes_pod_label_app_kubernetes_io_name
+        regex: ecommerce-api
+        action: keep
+      - source_labels:
+          - __meta_kubernetes_pod_name
+        target_label: pod
+      - source_labels:
+          - __meta_kubernetes_namespace
+        target_label: namespace
+      - source_labels:
+          - __meta_kubernetes_pod_node_name
+        target_label: node
+      - source_labels:
+          - __meta_kubernetes_pod_label_app_kubernetes_io_component
+        target_label: component
+    static_configs:
+      - targets:
+          - ecommerce-api.ecommerce.svc.cluster.local:3000
+        labels:
+          service: ecommerce-api
+          team: platform
+
+  - job_name: redis-exporter
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - redis-exporter.ecommerce.svc.cluster.local:9121
+        labels:
+          service: redis
+          team: platform
+    metric_relabel_configs:
+      - source_labels:
+          - __name__
+        regex: redis_(commands_total|connected_clients|used_memory_bytes|keyspace_hits_total|keyspace_misses_total|blocked_clients|evicted_keys_total|expired_keys_total|uptime_in_seconds)
+        action: keep
+
+  - job_name: node-exporter
+    scrape_interval: 15s
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - source_labels:
+          - __address__
+        regex: (.+):(.+)
+        target_label: __address__
+        replacement: ${1}:9100
+      - source_labels:
+          - __meta_kubernetes_node_name
+        target_label: node
+    static_configs:
+      - targets:
+          - node-exporter.monitoring.svc.cluster.local:9100
+        labels:
+          service: node-exporter

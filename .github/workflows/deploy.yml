@@ -1,0 +1,253 @@
+name: ArgoCD Deploy & Verify
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "kubernetes/**"
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  ARGOCD_SERVER: ${{ secrets.ARGOCD_SERVER }}
+  ARGOCD_APP_NAME: ecommerce-api-prod
+  ARGOCD_APP_STAGING: ecommerce-api-staging
+  SMOKE_TEST_URL: ${{ secrets.SMOKE_TEST_URL }}
+  AWS_REGION: us-east-1
+
+jobs:
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          role-session-name: deploy-staging-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o argocd "https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64"
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+
+      - name: Login to ArgoCD
+        run: |
+          argocd login "${{ env.ARGOCD_SERVER }}" \
+            --username admin \
+            --password "${{ secrets.ARGOCD_ADMIN_PASSWORD }}" \
+            --grpc-web
+
+      - name: Trigger ArgoCD sync for staging
+        run: |
+          argocd app sync "${{ env.ARGOCD_APP_STAGING }}" \
+            --grpc-web \
+            --prune \
+            --timeout 300
+
+      - name: Wait for staging rollout to complete
+        run: |
+          argocd app wait "${{ env.ARGOCD_APP_STAGING }}" \
+            --grpc-web \
+            --timeout 300 \
+            --health
+
+      - name: Verify ArgoCD staging sync status
+        id: staging-status
+        run: |
+          SYNC_STATUS=$(argocd app get "${{ env.ARGOCD_APP_STAGING }}" --grpc-web -o json | jq -r '.status.sync.status')
+          HEALTH_STATUS=$(argocd app get "${{ env.ARGOCD_APP_STAGING }}" --grpc-web -o json | jq -r '.status.health.status')
+
+          echo "sync-status=${SYNC_STATUS}" >> "$GITHUB_OUTPUT"
+          echo "health-status=${HEALTH_STATUS}" >> "$GITHUB_OUTPUT"
+
+          echo "Staging Sync Status: ${SYNC_STATUS}"
+          echo "Staging Health Status: ${HEALTH_STATUS}"
+
+          if [ "$SYNC_STATUS" != "Synced" ] || [ "$HEALTH_STATUS" != "Healthy" ]; then
+            echo "Staging deployment is not healthy"
+            exit 1
+          fi
+
+      - name: Run staging smoke tests
+        run: |
+          STAGING_URL="${{ secrets.STAGING_URL }}"
+
+          echo "Running smoke tests against staging: ${STAGING_URL}"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${STAGING_URL}/health")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Health check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Health check passed (HTTP ${HTTP_STATUS})"
+
+          HEALTH_RESPONSE=$(curl -s --max-time 10 "${STAGING_URL}/health")
+          STATUS=$(echo "$HEALTH_RESPONSE" | jq -r '.status')
+          if [ "$STATUS" != "healthy" ]; then
+            echo "Health response status is not healthy: ${STATUS}"
+            exit 1
+          fi
+          echo "Health status is: ${STATUS}"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${STAGING_URL}/ready")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Readiness check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Readiness check passed (HTTP ${HTTP_STATUS})"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${STAGING_URL}/api/products")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Products API check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Products API check passed (HTTP ${HTTP_STATUS})"
+
+          echo "All staging smoke tests passed"
+
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs:
+      - deploy-staging
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          role-session-name: deploy-prod-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o argocd "https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64"
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+
+      - name: Login to ArgoCD
+        run: |
+          argocd login "${{ env.ARGOCD_SERVER }}" \
+            --username admin \
+            --password "${{ secrets.ARGOCD_ADMIN_PASSWORD }}" \
+            --grpc-web
+
+      - name: Capture pre-deployment state for rollback
+        id: pre-deploy
+        run: |
+          CURRENT_REVISION=$(argocd app get "${{ env.ARGOCD_APP_NAME }}" --grpc-web -o json | jq -r '.status.sync.revision')
+          echo "current-revision=${CURRENT_REVISION}" >> "$GITHUB_OUTPUT"
+          echo "Pre-deployment revision: ${CURRENT_REVISION}"
+
+      - name: Trigger ArgoCD sync for production
+        run: |
+          argocd app sync "${{ env.ARGOCD_APP_NAME }}" \
+            --grpc-web \
+            --prune \
+            --timeout 300
+
+      - name: Wait for production rollout to complete
+        run: |
+          argocd app wait "${{ env.ARGOCD_APP_NAME }}" \
+            --grpc-web \
+            --timeout 300 \
+            --health
+
+      - name: Verify ArgoCD production sync status
+        id: prod-status
+        run: |
+          SYNC_STATUS=$(argocd app get "${{ env.ARGOCD_APP_NAME }}" --grpc-web -o json | jq -r '.status.sync.status')
+          HEALTH_STATUS=$(argocd app get "${{ env.ARGOCD_APP_NAME }}" --grpc-web -o json | jq -r '.status.health.status')
+
+          echo "sync-status=${SYNC_STATUS}" >> "$GITHUB_OUTPUT"
+          echo "health-status=${HEALTH_STATUS}" >> "$GITHUB_OUTPUT"
+
+          echo "Production Sync Status: ${SYNC_STATUS}"
+          echo "Production Health Status: ${HEALTH_STATUS}"
+
+          if [ "$SYNC_STATUS" != "Synced" ] || [ "$HEALTH_STATUS" != "Healthy" ]; then
+            echo "Production deployment is not healthy"
+            exit 1
+          fi
+
+      - name: Run production smoke tests
+        id: smoke-tests
+        run: |
+          echo "Running smoke tests against production: ${{ env.SMOKE_TEST_URL }}"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${{ env.SMOKE_TEST_URL }}/health")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Health check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Health check passed (HTTP ${HTTP_STATUS})"
+
+          HEALTH_RESPONSE=$(curl -s --max-time 10 "${{ env.SMOKE_TEST_URL }}/health")
+          STATUS=$(echo "$HEALTH_RESPONSE" | jq -r '.status')
+          if [ "$STATUS" != "healthy" ]; then
+            echo "Health response status is not healthy: ${STATUS}"
+            exit 1
+          fi
+          echo "Health status is: ${STATUS}"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${{ env.SMOKE_TEST_URL }}/ready")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Readiness check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Readiness check passed (HTTP ${HTTP_STATUS})"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${{ env.SMOKE_TEST_URL }}/api/products")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Products API check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Products API check passed (HTTP ${HTTP_STATUS})"
+
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${{ env.SMOKE_TEST_URL }}/metrics")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Metrics endpoint check failed with status ${HTTP_STATUS}"
+            exit 1
+          fi
+          echo "Metrics endpoint check passed (HTTP ${HTTP_STATUS})"
+
+          echo "All production smoke tests passed"
+
+      - name: Rollback on failure
+        if: failure()
+        env:
+          ROLLBACK_REVISION: ${{ steps.pre-deploy.outputs.current-revision }}
+        run: |
+          echo "Deployment failed, rolling back to revision: ${ROLLBACK_REVISION}"
+
+          argocd app rollback "${{ env.ARGOCD_APP_NAME }}" \
+            --grpc-web \
+            "${ROLLBACK_REVISION}"
+
+          argocd app wait "${{ env.ARGOCD_APP_NAME }}" \
+            --grpc-web \
+            --timeout 300 \
+            --health
+
+          HEALTH_STATUS=$(argocd app get "${{ env.ARGOCD_APP_NAME }}" --grpc-web -o json | jq -r '.status.health.status')
+          echo "Post-rollback health status: ${HEALTH_STATUS}"
+
+          if [ "$HEALTH_STATUS" != "Healthy" ]; then
+            echo "CRITICAL: Rollback did not restore healthy state"
+            exit 1
+          fi
+
+          echo "Rollback completed successfully"

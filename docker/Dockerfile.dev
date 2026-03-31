@@ -1,0 +1,17 @@
+FROM node:20-alpine
+
+WORKDIR /app
+
+RUN npm install -g nodemon
+
+COPY app/package.json app/package-lock.json* ./
+RUN npm install
+
+COPY app/ ./
+
+ENV NODE_ENV=development \
+    PORT=3000
+
+EXPOSE 3000
+
+CMD ["nodemon", "--watch", ".", "--ext", "js,json", "server.js"]
